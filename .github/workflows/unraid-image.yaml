@@ -1,0 +1,158 @@
+name: Unraid image
+
+# Tests this branch and publishes it as ghcr.io/<owner>/panel:latest.
+on:
+  push:
+    branches:
+      - unraid
+
+concurrency:
+  group: unraid-image
+  cancel-in-progress: true
+
+env:
+  # The Panel release this branch is based on.
+  PANEL_VERSION: "1.0.1"
+
+jobs:
+  test:
+    name: Test
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    env:
+      APP_ENV: testing
+      APP_DEBUG: "false"
+      APP_KEY: ThisIsARandomStringForTests12345
+      APP_TIMEZONE: UTC
+      APP_URL: http://localhost/
+      CACHE_DRIVER: array
+      MAIL_MAILER: array
+      SESSION_DRIVER: array
+      QUEUE_CONNECTION: sync
+      GUZZLE_TIMEOUT: 60
+      GUZZLE_CONNECT_TIMEOUT: 60
+      DB_CONNECTION: sqlite
+      DB_DATABASE: testing.sqlite
+      CREATE_SNAPSHOTS: "false"
+    steps:
+      - name: Code checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Setup PHP
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: "8.5"
+          extensions: bcmath, curl, gd, mbstring, mysql, openssl, pdo, tokenizer, xml, zip
+          tools: composer:v2
+          coverage: none
+
+      - name: Install dependencies
+        run: composer install --no-interaction --no-progress --no-scripts
+
+      - name: Run migrations
+        run: |
+          touch database/testing.sqlite
+          php artisan migrate --force --seed
+
+      - name: Integration tests
+        run: vendor/bin/pest tests/Integration --parallel --do-not-fail-on-phpunit-warning
+
+      - name: Filament tests
+        run: vendor/bin/pest tests/Filament --parallel --do-not-fail-on-phpunit-warning
+
+  publish:
+    name: Build and publish
+    needs: test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: write
+    # The Dockerfile takes its base image from a registry on this address.
+    services:
+      registry:
+        image: registry:2
+        ports:
+          - 5000:5000
+    steps:
+      - name: Code checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Stamp version
+        uses: ./.github/actions/stamp-version
+        with:
+          version: ${{ env.PANEL_VERSION }}
+
+      - name: Docker metadata
+        id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ghcr.io/${{ github.repository }}
+          tags: |
+            type=raw,value=latest
+            type=raw,value=${{ env.PANEL_VERSION }}
+            type=sha
+          labels: |
+            org.opencontainers.image.title=Pelican Panel for Unraid
+            org.opencontainers.image.description=Pelican Panel with Unraid defaults and server icons on creation
+            org.opencontainers.image.version=${{ env.PANEL_VERSION }}
+
+      - name: Setup Docker buildx
+        uses: docker/setup-buildx-action@v4
+        with:
+          driver-opts: network=host
+
+      - name: Build base image
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: ./Dockerfile.base
+          platforms: linux/amd64
+          provenance: false
+          push: true
+          tags: localhost:5000/base-php:amd64
+          cache-from: type=gha,scope=base-php
+          cache-to: type=gha,scope=base-php
+
+      - name: Login to GitHub Container Registry
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build image
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: linux/amd64
+          build-args: |
+            VERSION=${{ env.PANEL_VERSION }}
+          tags: |
+            ${{ steps.meta.outputs.tags }}
+            localhost:5000/panel:test
+          labels: ${{ steps.meta.outputs.labels }}
+          provenance: false
+          outputs: type=docker
+
+      # Starts the image like a new installation before anything is published.
+      - name: Check that the panel starts
+        run: |
+          docker run -d --name panel -p 8081:80 -e APP_URL=http://localhost:8081 localhost:5000/panel:test
+          for i in $(seq 1 60); do
+            if curl -sf -o /dev/null http://localhost:8081/up; then echo "Panel is up"; exit 0; fi
+            sleep 3
+          done
+          docker logs panel
+          exit 1
+
+      - name: Publish image
+        env:
+          TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          while read -r tag; do docker push "$tag"; done <<< "$TAGS"
