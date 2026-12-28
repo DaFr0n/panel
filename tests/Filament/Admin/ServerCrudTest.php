@@ -16,6 +16,10 @@ use App\Repositories\Daemon\DaemonServerRepository;
 use Filament\Actions\Testing\TestAction;
 use Filament\Facades\Filament;
 use Filament\Forms\Components\CheckboxList;
+use Illuminate\Http\Client\ConnectionException;
+use Illuminate\Http\UploadedFile;
+use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Str;
 use Spatie\Permission\Models\Permission;
 
@@ -70,6 +74,89 @@ it('can create a server', function () {
         'owner_id' => $this->admin->id,
         'egg_id' => $egg->id,
     ]);
+});
+
+describe('icon on create', function () {
+    beforeEach(function () {
+        Storage::fake('public');
+
+        $node = Node::factory()->create();
+        $this->formData = [
+            'name' => 'icon-server',
+            'node_id' => $node->id,
+            'owner_id' => $this->admin->id,
+            'allocation_id' => Allocation::factory()->create(['node_id' => $node->id, 'server_id' => null])->id,
+            'egg_id' => Egg::factory()->create()->id,
+            'startup' => 'java -jar test.jar',
+            'image' => 'ghcr.io/pelican-eggs/yolks:java_21',
+        ];
+        $this->png = UploadedFile::fake()->image('icon.png', 32, 32);
+        $this->daemon = Mockery::mock(DaemonServerRepository::class);
+        $this->daemon->shouldReceive('setServer')->andReturnSelf();
+        $this->swap(DaemonServerRepository::class, $this->daemon);
+    });
+
+    it('stores the icon before the node creates the server', function (string $source) {
+        $content = $this->png->getContent();
+        Http::fake(['https://93.184.215.14/*' => Http::response($content, 200, ['Content-Type' => 'image/png'])]);
+
+        $iconsAtDaemonCall = null;
+        $this->daemon->expects('create')->andReturnUsing(function () use (&$iconsAtDaemonCall) {
+            $iconsAtDaemonCall = Storage::disk('public')->files('icons/server');
+        });
+
+        livewire(CreateServer::class)
+            ->fillForm([...$this->formData, ...($source === 'upload' ? ['icon' => $this->png] : ['icon_url' => 'https://93.184.215.14/logo.jpg'])])
+            ->call('create')
+            ->assertHasNoFormErrors();
+
+        $server = Server::query()->where('name', 'icon-server')->firstOrFail();
+        expect($iconsAtDaemonCall)->toBe(["icons/server/$server->uuid.png"])
+            ->and(Storage::disk('public')->get("icons/server/$server->uuid.png"))->toBe($content);
+    })->with(['upload', 'link']);
+
+    it('stores no icon when none is given', function () {
+        $this->daemon->expects('create')->andReturnUndefined();
+
+        livewire(CreateServer::class)->fillForm($this->formData)->call('create')->assertHasNoFormErrors();
+
+        expect(Storage::disk('public')->allFiles('icons/server'))->toBeEmpty();
+    });
+
+    it('does not request icons from internal addresses', function () {
+        Http::fake();
+        $this->daemon->shouldNotReceive('create');
+
+        livewire(CreateServer::class)
+            ->fillForm([...$this->formData, 'icon_url' => 'http://127.0.0.1/icon.png'])
+            ->call('create')
+            ->assertHasFormErrors(['icon_url']);
+
+        Http::assertNothingSent();
+        $this->assertDatabaseMissing('servers', ['name' => 'icon-server']);
+    });
+
+    it('does not create a server with a link that is not an image', function () {
+        Http::fake(['*' => Http::response('{}', 200, ['Content-Type' => 'application/json'])]);
+        $this->daemon->shouldNotReceive('create');
+
+        livewire(CreateServer::class)
+            ->fillForm([...$this->formData, 'icon_url' => 'https://93.184.215.14/icon.png'])
+            ->call('create')
+            ->assertNotified(trans('admin/server.notifications.create_failed'));
+
+        $this->assertDatabaseMissing('servers', ['name' => 'icon-server']);
+    });
+
+    it('removes the icon when the node cannot create the server', function () {
+        $this->daemon->expects('create')->andThrow(new ConnectionException('offline'));
+        $this->daemon->shouldReceive('delete');
+
+        livewire(CreateServer::class)->fillForm([...$this->formData, 'icon' => $this->png])->call('create');
+
+        $this->assertDatabaseMissing('servers', ['name' => 'icon-server']);
+        expect(Storage::disk('public')->allFiles('icons/server'))->toBeEmpty();
+    });
 });
 
 it('can edit a server', function () {

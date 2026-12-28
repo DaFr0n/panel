@@ -4,7 +4,7 @@ namespace App\Filament\Components\Actions;
 
 use App\Enums\TablerIcon;
 use App\Models\Traits\HasIcon;
-use App\Services\Helpers\ExternalUrlFetcher;
+use App\Services\Helpers\IconFetcher;
 use Exception;
 use Filament\Actions\Action;
 use Filament\Forms\Components\FileUpload;
@@ -20,9 +20,6 @@ use Livewire\Features\SupportFileUploads\TemporaryUploadedFile;
 
 class UploadIcon extends Action
 {
-    /** The largest icon that is downloaded from a link, the same as an uploaded one. */
-    public const MAX_ICON_BYTES = 256 * 1024;
-
     /** @var string[] */
     protected ?array $iconFormats = null;
 
@@ -58,7 +55,7 @@ class UploadIcon extends Action
                                 ->reactive()
                                 ->autocomplete(false)
                                 ->debounce(500)
-                                ->afterStateUpdated(function ($state, Set $set, ExternalUrlFetcher $fetcher) {
+                                ->afterStateUpdated(function ($state, Set $set, IconFetcher $fetcher) {
                                     if (!$state) {
                                         $set('icon_url_error', null);
 
@@ -66,7 +63,7 @@ class UploadIcon extends Action
                                     }
 
                                     try {
-                                        $this->validateIconUrl($state, $fetcher);
+                                        $fetcher->validateUrl($state);
 
                                         $set('icon_url_error', null);
                                     } catch (Exception $exception) {
@@ -101,22 +98,11 @@ class UploadIcon extends Action
                 ]),
         ]);
 
-        $this->action(function (array $data, $record, ExternalUrlFetcher $fetcher) {
+        $this->action(function (array $data, $record, IconFetcher $fetcher) {
             if (!empty($data['icon_url'])) {
-                $this->validateIconUrl($data['icon_url'], $fetcher);
+                $icon = $fetcher->fromUrl($data['icon_url'], $this->getIconFormats());
 
-                // One byte past the limit tells an icon that is too large from one that fits.
-                $content = $fetcher->fetch($data['icon_url'], self::MAX_ICON_BYTES + 1, deadline: 5);
-
-                throw_if($content === null || strlen($content) > self::MAX_ICON_BYTES, new Exception(trans('admin/egg.import.invalid_url')));
-
-                // Icons are public, so only store what is an image, with the extension of
-                // the format it is in rather than the one the link names.
-                $extension = $this->detectIconExtension($content);
-
-                throw_if($extension === null, new Exception(trans('admin/egg.import.invalid_url')));
-
-                $record->writeIcon($extension, $content);
+                $record->writeIcon($icon['extension'], $icon['content']);
 
                 Notification::make()
                     ->title(trans('admin/egg.import.icon_updated'))
@@ -134,32 +120,6 @@ class UploadIcon extends Action
                     ->send();
             }
         });
-    }
-
-    protected function validateIconUrl(string $url, ExternalUrlFetcher $fetcher): void
-    {
-        throw_unless(in_array(parse_url($url, PHP_URL_SCHEME), ['http', 'https'], true), new Exception(trans('admin/egg.import.invalid_url')));
-
-        throw_unless(filter_var($url, FILTER_VALIDATE_URL), new Exception(trans('admin/egg.import.invalid_url')));
-
-        throw_unless($fetcher->isPublicUrl($url), new Exception(trans('admin/egg.import.no_local_ip')));
-    }
-
-    /**
-     * The extension of an image in one of the allowed icon formats, or null when
-     * the content is not one.
-     */
-    protected function detectIconExtension(string $content): ?string
-    {
-        $info = @getimagesizefromstring($content);
-        $mime = is_array($info) ? $info['mime'] : null;
-        if (!is_string($mime) || !in_array($mime, $this->getIconFormats(), true)) {
-            return null;
-        }
-
-        $extension = array_search($mime, HasIcon::$iconFormats, true);
-
-        return is_string($extension) ? $extension : null;
     }
 
     /** @param string[] $iconFormats */

@@ -11,6 +11,7 @@ use App\Models\Allocation;
 use App\Models\Egg;
 use App\Models\Node;
 use App\Models\Server;
+use App\Models\Traits\HasIcon;
 use App\Models\User;
 use App\Services\Allocations\AssignmentService;
 use App\Services\Backups\BackupConfigResolver;
@@ -18,6 +19,7 @@ use App\Services\Backups\RestoreSource;
 use App\Services\Backups\ServerConfigImporterService;
 use App\Services\Backups\ServerRestoreService;
 use App\Services\Helpers\EggHubService;
+use App\Services\Helpers\IconFetcher;
 use App\Services\Servers\RandomWordService;
 use App\Services\Servers\ServerCreationService;
 use App\Services\Users\UserCreationService;
@@ -25,8 +27,10 @@ use App\Traits\Filament\CanCustomizeFormComponents;
 use App\Traits\Filament\CanCustomizeHeaderActions;
 use App\Traits\Filament\CanCustomizeHeaderWidgets;
 use App\Traits\Filament\CanCustomizeSteps;
+use Closure;
 use Exception;
 use Filament\Actions\Action;
+use Filament\Forms\Components\FileUpload;
 use Filament\Forms\Components\Hidden;
 use Filament\Forms\Components\KeyValue;
 use Filament\Forms\Components\Repeater;
@@ -54,10 +58,12 @@ use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Support\Arr;
 use Illuminate\Support\Facades\Blade;
+use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\HtmlString;
 use Illuminate\Support\Str;
 use Livewire\Attributes\Locked;
 use Livewire\Attributes\On;
+use Livewire\Features\SupportFileUploads\TemporaryUploadedFile;
 use LogicException;
 use Random\RandomException;
 
@@ -83,6 +89,8 @@ class CreateServer extends CreateRecord
     private ServerRestoreService $restoreService;
 
     private EggHubService $eggHubService;
+
+    private IconFetcher $iconFetcher;
 
     /**
      * Where the files come from when creating a server from a backup.
@@ -129,12 +137,14 @@ class CreateServer extends CreateRecord
         BackupConfigResolver $configResolver,
         ServerRestoreService $restoreService,
         EggHubService $eggHubService,
+        IconFetcher $iconFetcher,
     ): void {
         $this->serverCreationService = $serverCreationService;
         $this->configImporter = $configImporter;
         $this->configResolver = $configResolver;
         $this->restoreService = $restoreService;
         $this->eggHubService = $eggHubService;
+        $this->iconFetcher = $iconFetcher;
     }
 
     public function mount(): void
@@ -681,6 +691,37 @@ class CreateServer extends CreateRecord
                             'sm' => 4,
                             'md' => 4,
                         ]),
+
+                    Fieldset::make(trans('admin/server.icon'))
+                        ->columnSpanFull()
+                        ->columns([
+                            'default' => 1,
+                            'sm' => 2,
+                        ])
+                        ->schema([
+                            FileUpload::make('icon')
+                                ->label(trans('admin/egg.import.file'))
+                                ->helperText(trans('admin/server.icon_help'))
+                                ->storeFiles(false)
+                                ->previewable()
+                                ->openable(false)
+                                ->downloadable(false)
+                                ->maxSize(IconFetcher::MAX_ICON_BYTES / 1024)
+                                ->maxFiles(1)
+                                ->imageEditor()
+                                ->image()
+                                ->acceptedFileTypes(array_values(HasIcon::$iconFormats)),
+                            TextInput::make('icon_url')
+                                ->label(trans('admin/egg.import.icon_url'))
+                                ->autocomplete(false)
+                                ->rule(fn () => function (string $attribute, mixed $value, Closure $fail) {
+                                    try {
+                                        $this->iconFetcher->validateUrl((string) $value);
+                                    } catch (Exception $exception) {
+                                        $fail($exception->getMessage());
+                                    }
+                                }),
+                        ]),
                 ]),
 
             Step::make(trans('admin/server.tabs.egg_configuration'))
@@ -1215,6 +1256,10 @@ class CreateServer extends CreateRecord
             $data['allocation_additional'] = collect($allocation_additional)->filter()->all();
         }
 
+        $uploadedIcon = Arr::pull($data, 'icon');
+        $iconUrl = Arr::pull($data, 'icon_url');
+        $iconPath = null;
+
         session()->put('last_utilized_node', $data['node_id']);
 
         // The backup is restored once the server is installed, and the server is
@@ -1226,8 +1271,17 @@ class CreateServer extends CreateRecord
         }
 
         try {
+            $icon = $this->resolveIcon($uploadedIcon, $iconUrl);
+            // Stored before the node is asked to create the server, so the icon is
+            // there by the time the server is started for the first time.
+            $storeIcon = function (Server $server) use ($icon, &$iconPath) {
+                if ($icon) {
+                    $iconPath = $server->writeIcon($icon['extension'], $icon['content']);
+                }
+            };
+
             if (!$this->restoreSource) {
-                return $this->serverCreationService->handle($data);
+                return $this->serverCreationService->handle($data, beforeDaemon: $storeIcon);
             }
 
             // The restore is recorded before the node is asked to create the server, so a
@@ -1242,7 +1296,8 @@ class CreateServer extends CreateRecord
                 throw new DisplayException(trans('admin/backup.restore.url_not_public'));
             }
 
-            $server = $this->serverCreationService->handle($data, beforeDaemon: function (Server $server) use ($source, $startOnCompletion) {
+            $server = $this->serverCreationService->handle($data, beforeDaemon: function (Server $server) use ($source, $startOnCompletion, $storeIcon) {
+                $storeIcon($server);
                 $this->restoreService->create($server, $source, $startOnCompletion);
             });
 
@@ -1252,6 +1307,11 @@ class CreateServer extends CreateRecord
 
             return $server;
         } catch (Exception $exception) {
+            // The server was not created, or removed again.
+            if ($iconPath) {
+                Storage::disk('public')->delete($iconPath);
+            }
+
             Notification::make()
                 ->title(trans('admin/server.notifications.create_failed'))
                 ->body($exception->getMessage())
@@ -1267,6 +1327,27 @@ class CreateServer extends CreateRecord
      * A server created from a backup opens on its edit page, where the restore
      * can be followed and the server managed once its files are back.
      */
+    /**
+     * The icon to give the server. An uploaded icon is used over one from a link.
+     *
+     * @return array{extension: string, content: string}|null
+     *
+     * @throws Exception when the icon cannot be used
+     */
+    private function resolveIcon(mixed $upload, mixed $url): ?array
+    {
+        if ($upload instanceof TemporaryUploadedFile) {
+            $content = $upload->get();
+            $extension = is_string($content) ? $this->iconFetcher->detectExtension($content) : null;
+
+            throw_if($extension === null, new Exception(trans('admin/server.icon_invalid')));
+
+            return ['extension' => $extension, 'content' => $content];
+        }
+
+        return is_string($url) && $url !== '' ? $this->iconFetcher->fromUrl($url) : null;
+    }
+
     protected function getRedirectUrl(): string
     {
         if ($this->restoreSource && $this->getResource()::canEdit($this->getRecord())) {
