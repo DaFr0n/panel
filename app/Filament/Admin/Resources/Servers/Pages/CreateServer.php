@@ -1259,6 +1259,7 @@ class CreateServer extends CreateRecord
         $uploadedIcon = Arr::pull($data, 'icon');
         $iconUrl = Arr::pull($data, 'icon_url');
         $iconPath = null;
+        $iconServer = null;
 
         session()->put('last_utilized_node', $data['node_id']);
 
@@ -1274,10 +1275,19 @@ class CreateServer extends CreateRecord
             $icon = $this->resolveIcon($uploadedIcon, $iconUrl);
             // Stored before the node is asked to create the server, so the icon is
             // there by the time the server is started for the first time.
-            $storeIcon = function (Server $server) use ($icon, &$iconPath) {
-                if ($icon) {
-                    $iconPath = $server->writeIcon($icon['extension'], $icon['content']);
+            $storeIcon = function (Server $server) use ($icon, &$iconPath, &$iconServer) {
+                if (!$icon) {
+                    return;
                 }
+
+                // The transaction this runs in can be retried, which creates the server
+                // again with another uuid.
+                if ($iconPath) {
+                    Storage::disk('public')->delete($iconPath);
+                }
+
+                $iconServer = $server->uuid;
+                $iconPath = $server->writeIcon($icon['extension'], $icon['content']);
             };
 
             if (!$this->restoreSource) {
@@ -1307,8 +1317,9 @@ class CreateServer extends CreateRecord
 
             return $server;
         } catch (Exception $exception) {
-            // The server was not created, or removed again.
-            if ($iconPath) {
+            // The server was not created or was removed again, unless creating it failed
+            // in a way that leaves it in place.
+            if ($iconPath && Server::query()->where('uuid', $iconServer)->doesntExist()) {
                 Storage::disk('public')->delete($iconPath);
             }
 
@@ -1323,10 +1334,6 @@ class CreateServer extends CreateRecord
         }
     }
 
-    /**
-     * A server created from a backup opens on its edit page, where the restore
-     * can be followed and the server managed once its files are back.
-     */
     /**
      * The icon to give the server. An uploaded icon is used over one from a link.
      *
@@ -1348,6 +1355,10 @@ class CreateServer extends CreateRecord
         return is_string($url) && $url !== '' ? $this->iconFetcher->fromUrl($url) : null;
     }
 
+    /**
+     * A server created from a backup opens on its edit page, where the restore
+     * can be followed and the server managed once its files are back.
+     */
     protected function getRedirectUrl(): string
     {
         if ($this->restoreSource && $this->getResource()::canEdit($this->getRecord())) {

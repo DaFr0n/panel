@@ -10,9 +10,11 @@ use App\Models\Egg;
 use App\Models\EggVariable;
 use App\Models\Mount;
 use App\Models\Node;
+use App\Models\Objects\DeploymentObject;
 use App\Models\Role;
 use App\Models\Server;
 use App\Repositories\Daemon\DaemonServerRepository;
+use App\Services\Servers\ServerCreationService;
 use Filament\Actions\Testing\TestAction;
 use Filament\Facades\Filament;
 use Filament\Forms\Components\CheckboxList;
@@ -156,6 +158,39 @@ describe('icon on create', function () {
 
         $this->assertDatabaseMissing('servers', ['name' => 'icon-server']);
         expect(Storage::disk('public')->allFiles('icons/server'))->toBeEmpty();
+    });
+
+    it('keeps the icon when the server is still there after creating it failed', function () {
+        $this->daemon->expects('create')->andThrow(new RuntimeException('unexpected'));
+
+        livewire(CreateServer::class)
+            ->fillForm([...$this->formData, 'icon' => $this->png])
+            ->call('create')
+            ->assertNotified(trans('admin/server.notifications.create_failed'));
+
+        $server = Server::query()->where('name', 'icon-server')->firstOrFail();
+        expect(Storage::disk('public')->allFiles('icons/server'))->toBe(["icons/server/$server->uuid.png"]);
+    });
+
+    it('only keeps the icon of the last attempt when creating the server is retried', function () {
+        $retried = Server::factory()->withNode()->make();
+        $server = Server::factory()->withNode()->create();
+
+        $service = Mockery::mock(ServerCreationService::class);
+        $service->expects('handle')->andReturnUsing(function (array $data, ?DeploymentObject $deployment = null, ?Closure $beforeDaemon = null) use ($retried, $server) {
+            $beforeDaemon($retried);
+            $beforeDaemon($server);
+
+            return $server;
+        });
+        $this->swap(ServerCreationService::class, $service);
+
+        livewire(CreateServer::class)
+            ->fillForm([...$this->formData, 'icon' => $this->png])
+            ->call('create')
+            ->assertHasNoFormErrors();
+
+        expect(Storage::disk('public')->allFiles('icons/server'))->toBe(["icons/server/$server->uuid.png"]);
     });
 });
 
