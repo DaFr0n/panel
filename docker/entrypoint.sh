@@ -106,44 +106,11 @@ php artisan view:cache
 
 # default to caddy not starting
 export SUPERVISORD_CADDY=false
-export CADDY_APP_URL="${APP_URL}"
 
-# checking if app url is https
-if (echo "${APP_URL}" | grep -qE '^https://'); then
-  # check lets encrypt email was set without a proxy
-  if [ -z "${LE_EMAIL}" ] && [ "${BEHIND_PROXY}" != "true" ]; then
-    echo "when app url is https a lets encrypt email must be set when not behind a proxy"
-    exit 1
-  fi
-  echo "https domain found setting email var"
-  export CADDY_LE_EMAIL="email ${LE_EMAIL}"
-fi
-
-# when running behind a proxy
-if [ "${BEHIND_PROXY}" = "true" ]; then
-  echo "running behind proxy"
-  echo "listening on port 80 internally"
-  export CADDY_LE_EMAIL=""
-  export CADDY_APP_URL=":80"
-  export CADDY_AUTO_HTTPS="auto_https off"
-  export ASSET_URL="${APP_URL}"
-fi
-
-# disable caddy if SKIP_CADDY is set
-if [ "${SKIP_CADDY:-}" = "true" ]; then
-  echo "Starting PHP-FPM only"
-else
-  echo "Starting PHP-FPM and Caddy"
-  # enable caddy
-  export SUPERVISORD_CADDY=true
-
-  # handle trusted proxies for caddy when variable has data
-  if [ -n "${TRUSTED_PROXIES:-}" ]; then
-    FORMATTED_PROXIES=$(echo "trusted_proxies static ${TRUSTED_PROXIES}" | sed 's/,/ /g')
-    export CADDY_TRUSTED_PROXIES="${FORMATTED_PROXIES}"
-    export CADDY_STRICT_PROXIES="trusted_proxies_strict"
-  fi
-fi
-
+echo "Starting PHP-FPM with NGINX"
+sed -i "s/client_max_body_size .*/client_max_body_size ${NGINX_UPLOAD};/" /etc/nginx/http.d/default.conf
+sed -i "s/client_body_timeout .*/client_body_timeout ${NGINX_TIMEOUT};/" /etc/nginx/http.d/default.conf
+sed -i 's#fastcgi_param PHP_VALUE "upload_max_filesize = 100M \\n post_max_size=100M";#fastcgi_param PHP_VALUE "upload_max_filesize = '${NGINX_UPLOAD}' \\n post_max_size='${NGINX_UPLOAD}' \\n memory_limit='${NGINX_UPLOAD}'";#' /etc/nginx/http.d/default.conf
+export SUPERVISORD_NGINX=true
 echo "Starting Supervisord"
 exec "$@"

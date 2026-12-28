@@ -60,13 +60,15 @@ RUN yarn run build
 # ================================
 FROM --platform=$TARGETOS/$TARGETARCH localhost:5000/base-php:$TARGETARCH AS final
 
+ENV NGINX_UPLOAD=138m
+ENV NGINX_TIMEOUT=120s
 WORKDIR /var/www/html
 
 RUN apk add --no-cache \
     # packages for running the panel
-    caddy ca-certificates supervisor supercronic fcgi \
-    # required for installing plugins. Pulled from https://github.com/pelican/panel/pull/2034
-    zip unzip 7zip bzip2-dev yarn git
+    nginx ca-certificates supervisor supercronic fcgi mysql-client php85-pgsql zip unzip 7zip bzip2-dev yarn git
+RUN sed -i 's/www-data:x:82:82:/www-data:x:99:100:/' /etc/passwd \
+&& sed -i 's/www-data:x:82:/www-data:x:100:/' /etc/group
 
 # Copy composer binary for runtime plugin dependency management
 COPY --from=composer /usr/local/bin/composer /usr/local/bin/composer
@@ -84,6 +86,10 @@ RUN mkdir -p /pelican-data/storage /var/run/supervisord \
     && chown -R www-data: /pelican-data .env ./storage ./bootstrap/cache /var/run/supervisord /var/www/html/public/storage \
     && chmod -R 770 /pelican-data ./storage ./bootstrap/cache /var/run/supervisord \
     && chown -R www-data: /usr/local/etc/php/ /usr/local/etc/php-fpm.d/ /var/www/html/composer.json /var/www/html/composer.lock
+RUN sed -i "/^user nginx;/d" /etc/nginx/nginx.conf
+RUN mkdir -p /run/nginx && chown -R www-data:www-data /run/nginx
+RUN chown -R www-data:www-data /var/log/nginx \
+    && chown -R www-data:www-data /var/lib/nginx
 # Configure PHP and PHP-FPM
 COPY docker/php/pelican.ini /usr/local/etc/php/conf.d/zz-pelican.ini
 COPY docker/php/pelican-pool.conf /usr/local/etc/php-fpm.d/zz-pelican.conf
@@ -94,6 +100,8 @@ COPY docker/Caddyfile /etc/caddy/Caddyfile
 COPY docker/crontab /etc/crontabs/crontab
 
 COPY docker/entrypoint.sh /entrypoint.sh
+COPY docker/magnon.conf /etc/nginx/http.d/default.conf
+RUN chown -R www-data:www-data /etc/nginx/http.d/
 COPY docker/healthcheck.sh /healthcheck.sh
 
 HEALTHCHECK --interval=30s --timeout=10s --start-period=2m --retries=3 \
